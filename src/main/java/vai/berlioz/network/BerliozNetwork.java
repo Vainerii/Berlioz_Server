@@ -93,15 +93,17 @@ public final class BerliozNetwork {
             int radius;
             String url;
             float fade;
+            float duration;
             try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(body))) {
                 radius = in.readInt();
                 url = in.readUTF();
                 fade = BerliozNetwork.readOptionalFloat(in, BroadcastManager.FADE_CLIENT_DEFAULT);
+                duration = BerliozNetwork.readOptionalFloat(in, -1f);
             } catch (IOException e) {
                 return;
             }
             if (!url.isEmpty())
-                broadcasts.startBroadcast(player, radius, url, fade);
+                broadcasts.startBroadcast(player, radius, url, fade, duration);
         });
         registerReceiver(MessageType.BROADCAST_PAUSE, (player, body) -> {
             if (player.hasPermission(PLAYLIST_PERMISSION)) {
@@ -136,7 +138,13 @@ public final class BerliozNetwork {
         registerReceiver(MessageType.ZONE_LIST_REQUEST, BerliozNetwork::handleZoneListRequest);
         registerReceiver(MessageType.ZONE_SAVE, BerliozNetwork::handleZoneSave);
         registerReceiver(MessageType.ZONE_DELETE, BerliozNetwork::handleZoneDelete);
-        registerReceiver(MessageType.ASK_NEXT, (player, body) -> broadcasts.askNext(player));
+        registerReceiver(MessageType.ASK_NEXT, (player, body) -> {
+            float duration = -1f;
+            try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(body))) {
+                duration = BerliozNetwork.readOptionalFloat(in, -1f);
+            } catch (IOException ignored) { }
+            broadcasts.askNext(player, duration);
+        });
     }
 
     private static float readOptionalFloat(DataInputStream in, float fallback) throws IOException {

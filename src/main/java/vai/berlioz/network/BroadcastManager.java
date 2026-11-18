@@ -37,6 +37,9 @@ public final class BroadcastManager implements Listener {
     private static final byte KIND_AMBIENT = 0x1;
     private static final byte KIND_SERVER = 0x2;
     private static final int MAX_RESYNCS_PER_TRACK = 3;
+    private static final double END_SLACK_S = 1.0;
+    private static final double NEAR_END_S = 2.0;
+    private static final float MIN_SERVER_TRACK_S = 5f;
     private static final int APPROACH_MARGIN = 20;
     private static final long MIN_SERVER_LOOP_MS = 5000L;
     private static final long SERVER_SOURCE_MAX_AGE_MS = 8L * 3600L * 1000L;
@@ -55,9 +58,15 @@ public final class BroadcastManager implements Listener {
         private long startMillis;
         // DJ-chosen fade (seconds) listeners apply on stop, seek and track change
         private float fade = FADE_CLIENT_DEFAULT;
+        private float duration = 0f;
+        private boolean ended;
 
         private double offset(long now) {
             return paused ? baseOffset : baseOffset + (now - startMillis) / 1000.0;
+        }
+
+        private boolean over(long now, double slack) {
+            return duration > 0f && offset(now) >= duration + slack;
         }
     }
 
@@ -99,11 +108,12 @@ public final class BroadcastManager implements Listener {
         Bukkit.getScheduler().runTaskTimer(plugin, this::tick, TICK_PERIOD, TICK_PERIOD);
     }
 
-    void startBroadcast(Player owner, int radius, String url, float fade) {
+    void startBroadcast(Player owner, int radius, String url, float fade, float duration) {
         Source s = new Source();
         s.ownerId = owner.getUniqueId();
         s.url = url;
         s.fade = BroadcastManager.clampFade(fade);
+        s.duration = Math.max(0f, duration);
         s.radius = Math.max(1, Math.min(radius, MAX_RADIUS));
         s.paused = false;
         s.baseOffset = 0;
@@ -224,6 +234,7 @@ public final class BroadcastManager implements Listener {
         Source s = sources.get(owner.getUniqueId());
         if (s == null) return;
         s.fade = BroadcastManager.clampFade(fade);
+        s.ended = false;
         s.baseOffset = Math.max(0f, offsetSeconds);
         s.startMillis = System.currentTimeMillis();
         long now = System.currentTimeMillis();
@@ -240,21 +251,48 @@ public final class BroadcastManager implements Listener {
     }
 
 
-    public void askNext(Player player) {
+    /** A track ended on player's client; reportedDuration is its length if the client knows it. */
+    public void askNext(Player player, float reportedDuration) {
         UUID id = player.getUniqueId();
         Heard last = heard.get(id);
         if (last == null) return;
         if (last.isServer) {
-            loopServer(player, last);
+            serverTrackEnded(player, last, reportedDuration);
             return;
         }
         if (!last.isAmbiant) {
-            resyncDjListener(player, last);
+            djTrackEnded(player, last, reportedDuration);
             return;
         }
         AmbientZone zone = zones.get(last.source);
         if (zone == null || zone.urls().isEmpty() || !zone.contains(player.getLocation())) return;
         sendAmbient(player, zone, last.ambientIndex + 1);
+    }
+
+    private void djTrackEnded(Player player, Heard last, float reportedDuration) {
+        Source dj = sources.get(last.source);
+        if (dj == null || !dj.url.equals(last.url)) return;
+        if (dj.duration <= 0f && reportedDuration > 0f) dj.duration = reportedDuration;
+        if (player.getUniqueId().equals(dj.ownerId)) {
+            endDjSource(dj);
+            return;
+        }
+        if (dj.ended || dj.over(System.currentTimeMillis(), -NEAR_END_S)) return;
+        resyncDjListener(player, last);
+    }
+
+    private void endDjSource(Source dj) {
+        if (dj.ended) return;
+        dj.ended = true;
+        Player owner = Bukkit.getPlayer(dj.ownerId);
+        if (owner == null) return;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(baos)) {
+            out.writeUTF(dj.url);
+        } catch (IOException e) {
+            return;
+        }
+        BerliozNetwork.send(owner, MessageType.SOURCE_ENDED, baos.toByteArray());
     }
 
     private void resyncDjListener(Player player, Heard last) {
@@ -269,14 +307,35 @@ public final class BroadcastManager implements Listener {
         sendPlayOrder(player, dj, System.currentTimeMillis());
     }
 
-    private void loopServer(Player player, Heard last) {
+    private void serverTrackEnded(Player player, Heard last, float reportedDuration) {
         Source s = serverSourceById(last.source);
         if (s == null || !s.url.equals(last.url) || !covers(s, player)) return;
         long now = System.currentTimeMillis();
+        if (s.duration <= 0f) {
+            // Learn the track length: from the client if it knows it, else from the timeline
+            float learned = reportedDuration > 0f ? reportedDuration : (float) s.offset(now);
+            s.duration = Math.max(MIN_SERVER_TRACK_S, learned);
+        }
+        if (s.over(now, -NEAR_END_S)) {
+            endServerSource(s);
+            return;
+        }
+        // This listener ended early (drop, late start): put them back on the shared timeline
         Long prev = lastServerLoop.get(player.getUniqueId());
         if (prev != null && now - prev < MIN_SERVER_LOOP_MS) return;
         lastServerLoop.put(player.getUniqueId(), now);
-        sendPlayOrder(player, s.url, 0f, false, KIND_SERVER, FADE_CLIENT_DEFAULT);
+        sendPlayOrder(player, s, now);
+    }
+
+    private void endServerSource(Source s) {
+        serverSources.values().remove(s);
+    }
+
+    private void checkTimelines(long now) {
+        for (Source s : sources.values()) {
+            if (!s.ended && s.over(now, END_SLACK_S)) endDjSource(s);
+        }
+        serverSources.values().removeIf(s -> s.over(now, END_SLACK_S));
     }
 
     @EventHandler
@@ -297,6 +356,7 @@ public final class BroadcastManager implements Listener {
             pruneCounter = 0;
             pruneServerSources(now);
         }
+        checkTimelines(now);
         for (Player p : Bukkit.getOnlinePlayers()) {
             UUID id = p.getUniqueId();
             boolean hasMod = hasBerlioz(p);
@@ -323,6 +383,7 @@ public final class BroadcastManager implements Listener {
     }
 
     private void serveDj(Player p, UUID id, Source dj, long now) {
+        if (dj.ended || dj.over(now, 0)) return;
         Heard last = heard.get(id);
         if (last == null || last.isAmbiant || last.isServer
                 || !last.source.equals(dj.ownerId) || !last.url.equals(dj.url)) {
