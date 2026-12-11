@@ -37,6 +37,7 @@ public final class BroadcastManager implements Listener {
     private static final byte KIND_AMBIENT = 0x1;
     private static final byte KIND_SERVER = 0x2;
     private static final int MAX_RESYNCS_PER_TRACK = 3;
+    private static final int MAX_TITLE_CHARS = 128;
     private static final double END_SLACK_S = 1.0;
     private static final double NEAR_END_S = 2.0;
     private static final float MIN_SERVER_TRACK_S = 5f;
@@ -60,6 +61,7 @@ public final class BroadcastManager implements Listener {
         private float fade = FADE_CLIENT_DEFAULT;
         private float duration = 0f;
         private boolean ended;
+        private String title = "";
 
         private double offset(long now) {
             return paused ? baseOffset : baseOffset + (now - startMillis) / 1000.0;
@@ -108,8 +110,9 @@ public final class BroadcastManager implements Listener {
         Bukkit.getScheduler().runTaskTimer(plugin, this::tick, TICK_PERIOD, TICK_PERIOD);
     }
 
-    void startBroadcast(Player owner, int radius, String url, float fade, float duration) {
+    void startBroadcast(Player owner, int radius, String url, float fade, float duration, String title) {
         Source s = new Source();
+        s.title = title.length() > MAX_TITLE_CHARS ? title.substring(0, MAX_TITLE_CHARS) : title;
         s.ownerId = owner.getUniqueId();
         s.url = url;
         s.fade = BroadcastManager.clampFade(fade);
@@ -553,7 +556,7 @@ public final class BroadcastManager implements Listener {
         List<String> urls = zone.urls();
         int idx = ((index % urls.size()) + urls.size()) % urls.size();
         String url = urls.get(idx);
-        sendPlayOrder(listener, url, 0f, false, KIND_AMBIENT, FADE_CLIENT_DEFAULT);
+        sendPlayOrder(listener, url, 0f, false, KIND_AMBIENT, FADE_CLIENT_DEFAULT, zone.aliases().get(idx));
         Heard h = new Heard();
         h.source = zone.id();
         h.url = url;
@@ -566,11 +569,11 @@ public final class BroadcastManager implements Listener {
     private static void sendPlayOrder(Player listener, Source source, long now) {
         byte kind = source.server ? KIND_SERVER : KIND_DJ;
         float fade = source.server ? FADE_CLIENT_DEFAULT : source.fade;
-        sendPlayOrder(listener, source.url, (float) source.offset(now), source.paused, kind, fade);
+        sendPlayOrder(listener, source.url, (float) source.offset(now), source.paused, kind, fade, source.title);
     }
 
     private static void sendPlayOrder(Player listener, String url, float offset, boolean paused, byte kind,
-            float fade) {
+            float fade, String title) {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         try (DataOutputStream out = new DataOutputStream(baos)) {
             out.writeFloat(offset);
@@ -578,6 +581,7 @@ public final class BroadcastManager implements Listener {
             out.writeByte(kind);
             out.writeUTF(url);
             out.writeFloat(fade);
+            out.writeUTF(title);
         } catch (IOException e) {
             return;
         }

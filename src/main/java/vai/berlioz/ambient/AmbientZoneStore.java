@@ -40,7 +40,7 @@ public final class AmbientZoneStore {
                 AmbientZone zone = new AmbientZone(id, name, world,
                         s.getInt("x1"), s.getInt("y1"), s.getInt("z1"),
                         s.getInt("x2"), s.getInt("y2"), s.getInt("z2"),
-                        s.getStringList("urls"));
+                        s.getStringList("urls"), s.getStringList("aliases"), AmbientZoneStore.readIds(s));
                 zones.put(id, zone);
             } catch (IllegalArgumentException e) {
                 plugin.getLogger().warning("Skipping malformed ambient zone: " + key);
@@ -66,6 +66,10 @@ public final class AmbientZoneStore {
             yaml.set(base + ".y2", z.y2());
             yaml.set(base + ".z2", z.z2());
             yaml.set(base + ".urls", new ArrayList<>(z.urls()));
+            yaml.set(base + ".aliases", new ArrayList<>(z.aliases()));
+            List<String> above = new ArrayList<>();
+            for (UUID other : z.above()) above.add(other.toString());
+            yaml.set(base + ".above", above);
         }
         try {
             File dir = plugin.getDataFolder();
@@ -91,45 +95,101 @@ public final class AmbientZoneStore {
     }
 
     public void put(AmbientZone zone) {
-        zones.put(zone.id(), zone);
+        AmbientZone old = zones.get(zone.id());
+        zones.put(zone.id(), old != null ? zone.withAbove(old.above()) : zone);
         save();
     }
 
     public void remove(UUID id) {
-        if (zones.remove(id) != null) save();
+        if (zones.remove(id) == null) return;
+        for (AmbientZone z : new ArrayList<>(zones.values())) {
+            if (z.above().contains(id)) {
+                Set<UUID> above = new HashSet<>(z.above());
+                above.remove(id);
+                zones.put(z.id(), z.withAbove(above));
+            }
+        }
+        save();
+    }
+
+    public void setOrder(List<UUID> topToBottom) {
+        List<UUID> ids = new ArrayList<>();
+        for (UUID id : topToBottom) {
+            if (zones.containsKey(id) && !ids.contains(id)) ids.add(id);
+        }
+        if (ids.size() < 2) return;
+        for (int i = 0; i < ids.size(); i++) {
+            AmbientZone z = zones.get(ids.get(i));
+            Set<UUID> above = new HashSet<>(z.above());
+            for (int j = 0; j < ids.size(); j++) {
+                if (j > i) above.add(ids.get(j));
+                if (j < i) above.remove(ids.get(j));
+            }
+            zones.put(z.id(), z.withAbove(above));
+        }
+        save();
     }
 
     public AmbientZone get(UUID id) {
         return zones.get(id);
     }
 
-    /**
-     * Zones in loc's world whose center is within radius blocks, nearest first.
-     * Is it too heavy ?
-     */
-    public List<AmbientZone> nearby(Location loc, double radius) {
+    // Zones of loc's world within radius of their nearest edge whose name contains nameFilter
+    // (case-insensitive, "" = all), nearest first, at most limit of them
+    public List<AmbientZone> nearby(Location loc, double radius, String nameFilter, int limit) {
         double r2 = radius * radius;
+        String filter = nameFilter.toLowerCase(Locale.ROOT);
         List<AmbientZone> out = new ArrayList<>();
         for (AmbientZone z : zones.values()) {
-            if (z.centerDistanceSq(loc) <= r2) out.add(z);
+            if (z.edgeDistanceSq(loc) > r2) continue;
+            if (!filter.isEmpty() && !z.name().toLowerCase(Locale.ROOT).contains(filter)) continue;
+            out.add(z);
         }
-        out.sort(Comparator.comparingDouble(a -> a.centerDistanceSq(loc)));
-        return out;
+        out.sort(Comparator.comparingDouble(a -> a.edgeDistanceSq(loc)));
+        return out.size() > limit ? new ArrayList<>(out.subList(0, limit)) : out;
     }
 
-    /** The zone with loc with nearest center, or null. */
-    public AmbientZone zoneAt(Location loc) {
-        AmbientZone best = null;
-        double bestSq = Double.MAX_VALUE;
+    /** Zones containing loc, highest priority first. */
+    public List<AmbientZone> zonesAt(Location loc) {
+        List<AmbientZone> here = new ArrayList<>();
         for (AmbientZone z : zones.values()) {
-            if (z.contains(loc)) {
-                double sq = z.centerDistanceSq(loc);
-                if (sq < bestSq) {
-                    bestSq = sq;
-                    best = z;
-                }
+            if (z.contains(loc)) here.add(z);
+        }
+        Map<UUID, Integer> score = new HashMap<>();
+        for (AmbientZone a : here) {
+            int n = 0;
+            for (AmbientZone b : here) {
+                if (a != b && AmbientZoneStore.beats(a, b)) n++;
+            }
+            score.put(a.id(), n);
+        }
+        here.sort(Comparator.<AmbientZone>comparingInt(z -> -score.get(z.id()))
+                .thenComparingLong(AmbientZone::volume)
+                .thenComparing(AmbientZone::id));
+        return here;
+    }
+
+    public AmbientZone zoneAt(Location loc) {
+        List<AmbientZone> here = zonesAt(loc);
+        return here.isEmpty() ? null : here.getFirst();
+    }
+
+    private static boolean beats(AmbientZone a, AmbientZone b) {
+        if (a.above().contains(b.id())) return true;
+        if (b.above().contains(a.id())) return false;
+        if (a.volume() != b.volume()) return a.volume() < b.volume();
+        return a.id().compareTo(b.id()) < 0;
+    }
+
+    private static Set<UUID> readIds(ConfigurationSection s) {
+        Set<UUID> out = new HashSet<>();
+        for (String raw : s.getStringList("above")) {
+            try {
+                out.add(UUID.fromString(raw));
+            } catch (IllegalArgumentException ignored) {
+                // Skip
             }
         }
-        return best;
+        return out;
     }
 }

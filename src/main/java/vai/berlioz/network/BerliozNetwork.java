@@ -43,13 +43,16 @@ public final class BerliozNetwork {
 
     private static final int MAX_CACHE_RADIUS = 256;
 
-    private static final int NEARBY_RADIUS = 300;
+    private static final int NEARBY_RADIUS = 2000;
 
-    private static final int MAX_LIST_RADIUS = 512;
+    private static final int MAX_LIST_RADIUS = 2000;
+    private static final int MAX_LISTED_ZONES = 30;
 
-    private static final int MAX_ZONE_URLS = 256;
+    private static final int MAX_ZONE_URLS = 100;
 
     private static final Map<Byte, Handler> HANDLERS = new HashMap<>();
+    private static final Map<UUID, Integer> zoneListRadius = new HashMap<>();
+    private static final Map<UUID, String> zoneListFilter = new HashMap<>();
 
     private static final Set<UUID> handshaked = new HashSet<>();
 
@@ -94,16 +97,18 @@ public final class BerliozNetwork {
             String url;
             float fade;
             float duration;
+            String title;
             try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(body))) {
                 radius = in.readInt();
                 url = in.readUTF();
                 fade = BerliozNetwork.readOptionalFloat(in, BroadcastManager.FADE_CLIENT_DEFAULT);
                 duration = BerliozNetwork.readOptionalFloat(in, -1f);
+                title = in.available() > 0 ? in.readUTF() : "";
             } catch (IOException e) {
                 return;
             }
             if (!url.isEmpty())
-                broadcasts.startBroadcast(player, radius, url, fade, duration);
+                broadcasts.startBroadcast(player, radius, url, fade, duration, title);
         });
         registerReceiver(MessageType.BROADCAST_PAUSE, (player, body) -> {
             if (player.hasPermission(PLAYLIST_PERMISSION)) {
@@ -138,6 +143,7 @@ public final class BerliozNetwork {
         registerReceiver(MessageType.ZONE_LIST_REQUEST, BerliozNetwork::handleZoneListRequest);
         registerReceiver(MessageType.ZONE_SAVE, BerliozNetwork::handleZoneSave);
         registerReceiver(MessageType.ZONE_DELETE, BerliozNetwork::handleZoneDelete);
+        registerReceiver(MessageType.ZONE_PRIORITY, BerliozNetwork::handleZonePriority);
         registerReceiver(MessageType.ASK_NEXT, (player, body) -> {
             float duration = -1f;
             try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(body))) {
@@ -170,7 +176,10 @@ public final class BerliozNetwork {
 
         @EventHandler
         public void onQuit(PlayerQuitEvent event) {
-            handshaked.remove(event.getPlayer().getUniqueId());
+            UUID id = event.getPlayer().getUniqueId();
+            handshaked.remove(id);
+            zoneListRadius.remove(id);
+            zoneListFilter.remove(id);
         }
     }
 
@@ -246,18 +255,39 @@ public final class BerliozNetwork {
 
     private static void handleZoneListRequest(Player player, byte[] body) {
         if (!player.hasPermission(AMBIENT_PERMISSION)) return; // No listing orders from normal players
-        int radius = body.length >= Integer.BYTES ? ByteBuffer.wrap(body).getInt() : NEARBY_RADIUS;
-        sendZoneList(player, radius);
+        int radius = NEARBY_RADIUS;
+        String nameFilter = "";
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(body))) {
+            if (in.available() >= Integer.BYTES) radius = in.readInt();
+            if (in.available() > 0) nameFilter = in.readUTF().strip();
+        } catch (IOException ignored) {
+        }
+        zoneListRadius.put(player.getUniqueId(), radius);
+        zoneListFilter.put(player.getUniqueId(), nameFilter);
+        sendZoneList(player, radius, nameFilter);
     }
 
-    private static void sendZoneList(Player player, int radius) {
+    private static void sendZoneList(Player player, int radius, String nameFilter) {
         int r = Math.max(1, Math.min(radius, MAX_LIST_RADIUS));
-        List<AmbientZone> nearby = ambientZones.nearby(player.getLocation(), r);
+        List<AmbientZone> nearby = ambientZones.nearby(player.getLocation(), r, nameFilter, MAX_LISTED_ZONES);
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         try (DataOutputStream out = new DataOutputStream(baos)) {
             out.writeInt(nearby.size());
             for (AmbientZone z : nearby) {
                 writeZone(out, z);
+            }
+            for (AmbientZone z : nearby) {
+                out.writeInt(z.aliases().size());
+                for (String alias : z.aliases()) {
+                    out.writeUTF(alias);
+                }
+            }
+            List<AmbientZone> here = ambientZones.zonesAt(player.getLocation());
+            out.writeInt(here.size());
+            for (AmbientZone z : here) {
+                out.writeLong(z.id().getMostSignificantBits());
+                out.writeLong(z.id().getLeastSignificantBits());
+                out.writeUTF(z.name());
             }
         } catch (IOException e) {
             return;
@@ -294,18 +324,28 @@ public final class BerliozNetwork {
             int x2 = in.readInt();
             int y2 = in.readInt();
             int z2 = in.readInt();
-            int count = Math.min(in.readInt(), MAX_ZONE_URLS);
+            int count = in.readInt();
             List<String> urls = new ArrayList<>();
-            for (int i = 0; i < count; i++)
-                urls.add(in.readUTF());
+            for (int i = 0; i < count; i++) {
+                String url = in.readUTF();
+                if (urls.size() < MAX_ZONE_URLS) urls.add(url);
+            }
+            List<String> aliases = new ArrayList<>();
+            if (in.available() > 0) {
+                int n = in.readInt();
+                for (int i = 0; i < n; i++) {
+                    String alias = in.readUTF();
+                    if (aliases.size() < urls.size()) aliases.add(alias);
+                }
+            }
             AmbientZone existing = hasId ? ambientZones.get(id) : null;
             UUID worldId = existing != null ? existing.world() : player.getWorld().getUID();
-            ambientZones.put(new AmbientZone(id, name, worldId, x1, y1, z1, x2, y2, z2, urls));
+            ambientZones.put(new AmbientZone(id, name, worldId, x1, y1, z1, x2, y2, z2, urls, aliases));
         } catch (IOException e) {
             plugin.getLogger().warning("Malformed ZONE_SAVE from " + player.getName());
             return;
         }
-        sendZoneList(player, NEARBY_RADIUS);
+        resendZoneList(player);
     }
 
     private static void handleZoneDelete(Player player, byte[] body) {
@@ -314,7 +354,28 @@ public final class BerliozNetwork {
         }
         ByteBuffer buf = ByteBuffer.wrap(body);
         ambientZones.remove(new UUID(buf.getLong(), buf.getLong()));
-        sendZoneList(player, NEARBY_RADIUS);
+        resendZoneList(player);
+    }
+
+    private static void handleZonePriority(Player player, byte[] body) {
+        if (!player.hasPermission(AMBIENT_PERMISSION)) return;
+        List<UUID> order = new ArrayList<>();
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(body))) {
+            int n = Math.min(in.readInt(), MAX_LISTED_ZONES);
+            for (int i = 0; i < n; i++) {
+                order.add(new UUID(in.readLong(), in.readLong()));
+            }
+        } catch (IOException e) {
+            plugin.getLogger().warning("Malformed ZONE_PRIORITY from " + player.getName());
+            return;
+        }
+        ambientZones.setOrder(order);
+        resendZoneList(player);
+    }
+
+    private static void resendZoneList(Player player) {
+        UUID id = player.getUniqueId();
+        sendZoneList(player, zoneListRadius.getOrDefault(id, NEARBY_RADIUS), zoneListFilter.getOrDefault(id, ""));
     }
 
     public static void registerReceiver(byte type, Handler handler) {

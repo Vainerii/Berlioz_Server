@@ -1,6 +1,7 @@
 package vai.berlioz.ambient;
 
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import org.bukkit.Location;
 import org.bukkit.World;
@@ -19,6 +20,10 @@ public final class AmbientZone {
     private final int y2;
     private final int z2;
     private final List<String> urls;
+    // Same as urls ; empty = no alias
+    private final List<String> aliases;
+    // Zones this one has priority over
+    private final Set<UUID> above;
     private final int minx;
     private final int maxx;
     private final int miny;
@@ -27,6 +32,16 @@ public final class AmbientZone {
     private final int maxz;
 
     public AmbientZone(UUID id, String name, UUID world, int x1, int y1, int z1, int x2, int y2, int z2, List<String> urls) {
+        this(id, name, world, x1, y1, z1, x2, y2, z2, urls, List.of());
+    }
+
+    public AmbientZone(UUID id, String name, UUID world, int x1, int y1, int z1, int x2, int y2, int z2,
+                       List<String> urls, List<String> aliases) {
+        this(id, name, world, x1, y1, z1, x2, y2, z2, urls, aliases, Set.of());
+    }
+
+    public AmbientZone(UUID id, String name, UUID world, int x1, int y1, int z1, int x2, int y2, int z2,
+                       List<String> urls, List<String> aliases, Set<UUID> above) {
         this.id = id;
         this.name = name;
         this.world = world;
@@ -43,6 +58,28 @@ public final class AmbientZone {
         this.minz = Math.min(z1, z2);
         this.maxz = Math.max(z1, z2);
         this.urls = List.copyOf(urls);
+        List<String> aligned = new java.util.ArrayList<>(urls.size());
+        for (int i = 0; i < urls.size(); i++) {
+            aligned.add(i < aliases.size() && aliases.get(i) != null ? aliases.get(i) : "");
+        }
+        this.aliases = List.copyOf(aligned);
+        this.above = Set.copyOf(above);
+    }
+
+    public AmbientZone withAbove(Set<UUID> newAbove) {
+        return new AmbientZone(id, name, world, x1, y1, z1, x2, y2, z2, urls, aliases, newAbove);
+    }
+
+    public Set<UUID> above() {
+        return above;
+    }
+
+    public long volume() {
+        return (long) (maxx - minx + 1) * (maxy - miny + 1) * (maxz - minz + 1);
+    }
+
+    public List<String> aliases() {
+        return aliases;
     }
 
     public UUID id() {
@@ -106,13 +143,17 @@ public final class AmbientZone {
         return (minz + maxz) / 2.0 + 0.5;
     }
 
-    /** Squared distance from loc to the box center, or max_double if another world. (we don't sqrt, it's too long) */
-    public double centerDistanceSq(Location loc) {
+    // Squared distance to the nearest point of the zone (0 inside), MAX_VALUE in another world
+    public double edgeDistanceSq(Location loc) {
         World w = loc.getWorld();
         if (w == null || !w.getUID().equals(world)) return Double.MAX_VALUE;
-        double dx = loc.getX() - centerX();
-        double dy = loc.getY() - centerY();
-        double dz = loc.getZ() - centerZ();
+        double dx = AmbientZone.outside(loc.getX(), minx, maxx + 1);
+        double dy = AmbientZone.outside(loc.getY(), miny, maxy + 1);
+        double dz = AmbientZone.outside(loc.getZ(), minz, maxz + 1);
         return dx * dx + dy * dy + dz * dz;
+    }
+
+    private static double outside(double v, double min, double max) {
+        return v < min ? min - v : (v > max ? v - max : 0);
     }
 }
