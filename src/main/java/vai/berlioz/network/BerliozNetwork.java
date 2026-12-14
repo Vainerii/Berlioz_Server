@@ -140,6 +140,16 @@ public final class BerliozNetwork {
             }
         });
 
+        registerReceiver(MessageType.PLAYBACK_STARTED, (player, body) -> {
+            if (!player.hasPermission(PLAYLIST_PERMISSION)) return;
+            try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(body))) {
+                String url = in.readUTF();
+                float position = in.readFloat();
+                broadcasts.playbackStarted(player, url, position);
+            } catch (IOException ignored) {
+            }
+        });
+
         registerReceiver(MessageType.ZONE_LIST_REQUEST, BerliozNetwork::handleZoneListRequest);
         registerReceiver(MessageType.ZONE_SAVE, BerliozNetwork::handleZoneSave);
         registerReceiver(MessageType.ZONE_DELETE, BerliozNetwork::handleZoneDelete);
@@ -160,7 +170,8 @@ public final class BerliozNetwork {
     private static void sendPermission(Player player) {
         send(player, MessageType.PERMISSION, new byte[] {
             (byte) (player.hasPermission(PLAYLIST_PERMISSION) ? 1 : 0),
-            (byte) (player.hasPermission(AMBIENT_PERMISSION) ? 1 : 0)
+            (byte) (player.hasPermission(AMBIENT_PERMISSION) ? 1 : 0),
+            (byte) MessageType.FEATURE_PLAYBACK_STARTED
         });
     }
 

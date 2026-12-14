@@ -12,7 +12,8 @@ public final class MessageType {
     public static final byte HELLO = 0x01; // C->S [raw utf8 version]
     public static final byte WELCOME = 0x02; // S->C [raw utf8 version]
     // Removed
-    public static final byte PERMISSION = 0x06; // S->C [byte playlist][byte ambient]
+    // S->C [byte playlist][byte ambient][byte features?=0]; features: bits of FEATURE_*, absent on old servers
+    public static final byte PERMISSION = 0x06;
     public static final byte CACHE_REQUEST = 0x07; // C->S [int radius][raw utf8 url]
     public static final byte CACHE_ORDER = 0x08; // S->C [raw utf8 url]
     // C->S [int radius][UTF url][float fade?=-1][float duration?=-1][UTF title?=""]
@@ -43,6 +44,11 @@ public final class MessageType {
     public static final byte SOURCE_ENDED = 0x18;
     // C->S [int n]{16B id} zones ordered from highest to lowest priority
     public static final byte ZONE_PRIORITY = 0x19;
+    // C->S [UTF url][float position] the DJ's client really started playing its broadcast url at position
+    public static final byte PLAYBACK_STARTED = 0x1A;
+
+    // PERMISSION feature bit: the server understands PLAYBACK_STARTED
+    public static final int FEATURE_PLAYBACK_STARTED = 1;
 
     private MessageType() {}
 }

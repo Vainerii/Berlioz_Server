@@ -126,6 +126,15 @@ public final class BroadcastManager implements Listener {
         heard.values().removeIf(h -> ownerId.equals(h.source) && !h.isAmbiant);
     }
 
+    void playbackStarted(Player owner, String url, float position) {
+        Source s = sources.get(owner.getUniqueId());
+        if (s == null || s.paused || s.ended || !s.url.equals(url)) return;
+        if (!Float.isFinite(position) || position < 0f) return;
+        if (s.duration > 0f && position > s.duration) return;
+        s.baseOffset = position;
+        s.startMillis = System.currentTimeMillis();
+    }
+
     void pauseBroadcast(Player owner) {
         Source s = sources.get(owner.getUniqueId());
         if (s != null && !s.paused) {
