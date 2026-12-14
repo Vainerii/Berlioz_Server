@@ -33,27 +33,46 @@ import vai.berlioz.Messages;
 import vai.berlioz.ambient.AmbientZone;
 import vai.berlioz.ambient.AmbientZoneStore;
 
-
+/**
+ * Server side of the Berlioz plugin-message protocol (see {@link MessageType}, {@link BerliozChannel}).
+ * <p>
+ * Registers the channel, dispatches incoming messages to per-type {@link Handler}s on the main server
+ * thread, owns the {@link BroadcastManager} and the {@link AmbientZoneStore}, and implements the
+ * zone list / save / delete / priority protocol. All state is static; {@link #init} must be called once
+ * from the plugin's enable phase.
+ */
 public final class BerliozNetwork {
+    /** Permission allowing a player to start and control DJ broadcasts and cache requests. */
     public static final String PLAYLIST_PERMISSION = "berlioz.playlist";
 
+    /** Permission allowing a player to list and edit ambient zones. */
     public static final String AMBIENT_PERMISSION = "berlioz.ambient";
 
+    /** Permission for the plugin's commands (checked outside this class). */
     public static final String COMMAND_PERMISSION = "berlioz.command";
 
+    /** Maximum radius, in blocks, of a cache order; larger requests are clamped. */
     private static final int MAX_CACHE_RADIUS = 256;
 
+    /** Default radius, in blocks, of a zone list when the client sends none. */
     private static final int NEARBY_RADIUS = 2000;
 
+    /** Maximum radius, in blocks, of a zone list; larger requests are clamped. */
     private static final int MAX_LIST_RADIUS = 2000;
+    /** Maximum number of zones in one zone list, and of ids accepted in a priority order. */
     private static final int MAX_LISTED_ZONES = 30;
 
+    /** Maximum number of urls kept per zone on save; extra urls are dropped. */
     private static final int MAX_ZONE_URLS = 100;
 
+    /** Receivers by message type byte. */
     private static final Map<Byte, Handler> HANDLERS = new HashMap<>();
+    /** Radius of each player's last zone list request, reused when the list is re-sent after an edit. */
     private static final Map<UUID, Integer> zoneListRadius = new HashMap<>();
+    /** Name filter of each player's last zone list request, reused when the list is re-sent. */
     private static final Map<UUID, String> zoneListFilter = new HashMap<>();
 
+    /** Players whose client sent {@link MessageType#HELLO} this session; cleared on quit. */
     private static final Set<UUID> handshaked = new HashSet<>();
 
     private static BroadcastManager broadcasts;
@@ -61,12 +80,27 @@ public final class BerliozNetwork {
 
     private static JavaPlugin plugin;
 
+    /** Receiver of one incoming message type. */
     public interface Handler {
+        /**
+         * Handles a message on the main server thread.
+         *
+         * @param player the sender
+         * @param body   message bytes without the leading type byte
+         */
         void handle(Player player, byte[] body);
     }
 
     private BerliozNetwork() {}
 
+    /**
+     * Registers the plugin channel, creates the zone store and broadcast manager, and registers all
+     * message receivers and the join/quit listener.
+     * <p>
+     * Reads {@code ambient-grace-seconds} (default 3) from the config as the broadcast manager's grace period.
+     *
+     * @param owner the plugin owning the channel
+     */
     public static void init(@NonNull JavaPlugin owner) {
         plugin = owner;
         var messenger = owner.getServer().getMessenger();
@@ -163,10 +197,12 @@ public final class BerliozNetwork {
         });
     }
 
+    /** Reads a trailing optional float, or returns {@code fallback} when fewer than 4 bytes remain. */
     private static float readOptionalFloat(DataInputStream in, float fallback) throws IOException {
         return in.available() >= Float.BYTES ? in.readFloat() : fallback;
     }
 
+    /** Sends {@link MessageType#PERMISSION}: playlist flag, ambient flag, then the supported feature bits. */
     private static void sendPermission(Player player) {
         send(player, MessageType.PERMISSION, new byte[] {
             (byte) (player.hasPermission(PLAYLIST_PERMISSION) ? 1 : 0),
@@ -175,7 +211,10 @@ public final class BerliozNetwork {
         });
     }
 
-    /** Schedules and show the "install Berlioz" for modless players. */
+    /**
+     * Schedules the "install Berlioz" reminder for modless players on join, and drops per-player state on quit.
+     * The reminder is controlled by {@code join-reminder.enabled} and {@code join-reminder.delay-seconds}.
+     */
     private static final class ConnectionListener implements org.bukkit.event.Listener {
         @EventHandler
         public void onJoin(PlayerJoinEvent event) {
@@ -194,6 +233,10 @@ public final class BerliozNetwork {
         }
     }
 
+    /**
+     * Sends the clickable Modrinth link to a player still online who neither sent HELLO nor registered the
+     * Berlioz channel. Uses {@code join-reminder.modrinth-url} from the config.
+     */
     private static void sendJoinReminder(UUID id) {
         Player player = Bukkit.getPlayer(id);
         if (player == null || handshaked.contains(id)
@@ -213,6 +256,14 @@ public final class BerliozNetwork {
                 .append(Component.text(Messages.get(lang, "reminder.post"), NamedTextColor.AQUA)));
     }
 
+    /**
+     * Forwards a request body's url to every other player of the sender's world within the requested radius.
+     * Body layout: [int radius][raw utf8 url]; the radius is clamped to 1..{@link #MAX_CACHE_RADIUS}.
+     * Requires {@link #PLAYLIST_PERMISSION}; denied requests are logged. Malformed or empty bodies are ignored.
+     *
+     * @param orderType message type sent to each recipient, with the url bytes as body
+     * @param label     verb used in log messages
+     */
     private static void relayToNearby(Player sender, byte[] body, byte orderType, String label) {
         if (!sender.hasPermission(PLAYLIST_PERMISSION)) {
             plugin.getLogger().info(
@@ -241,16 +292,26 @@ public final class BerliozNetwork {
                 sender.getName() + " asked " + sent + " nearby player(s) to " + label + " " + url);
     }
 
-
+    /**
+     * Starts a server-originated broadcast (kind "server") at a location; delegates to
+     * {@link BroadcastManager}.
+     *
+     * @param radius       radius in blocks
+     * @param commandBlock whether the broadcast was triggered by a command block
+     */
     public static void startServerBroadcast(Location origin, int radius, String url, boolean commandBlock) {
         broadcasts.startServerBroadcast(origin, radius, url, commandBlock);
     }
 
-
+    /** Stops the server broadcast near the given location; delegates to {@link BroadcastManager}. */
     public static void stopServerBroadcast(Location near) {
         broadcasts.stopServerBroadcast(near);
     }
 
+    /**
+     * Sends {@link MessageType#CACHE_ORDER} for the url to every player of the origin's world within the radius
+     * (clamped to 1..{@link #MAX_CACHE_RADIUS} blocks). No permission check.
+     */
     public static void broadcastCache(Location origin, int radius, String url) {
         if (origin.getWorld() == null || url.isEmpty()) return;
         int r = Math.max(1, Math.min(radius, MAX_CACHE_RADIUS));
@@ -264,8 +325,13 @@ public final class BerliozNetwork {
         }
     }
 
+    /**
+     * Handles {@link MessageType#ZONE_LIST_REQUEST}: remembers the player's radius and name filter for later
+     * re-sends, then replies with the zone list. Requires {@link #AMBIENT_PERMISSION}.
+     * Missing fields default to {@link #NEARBY_RADIUS} and no filter.
+     */
     private static void handleZoneListRequest(Player player, byte[] body) {
-        if (!player.hasPermission(AMBIENT_PERMISSION)) return; // No listing orders from normal players
+        if (!player.hasPermission(AMBIENT_PERMISSION)) return;
         int radius = NEARBY_RADIUS;
         String nameFilter = "";
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(body))) {
@@ -278,6 +344,11 @@ public final class BerliozNetwork {
         sendZoneList(player, radius, nameFilter);
     }
 
+    /**
+     * Sends {@link MessageType#ZONE_LIST}: up to {@link #MAX_LISTED_ZONES} zones near the player (radius clamped
+     * to 1..{@link #MAX_LIST_RADIUS} blocks, filtered by name), their alias blocks, then the zones containing
+     * the player's current position. Nothing is sent if serialization fails.
+     */
     private static void sendZoneList(Player player, int radius, String nameFilter) {
         int r = Math.max(1, Math.min(radius, MAX_LIST_RADIUS));
         List<AmbientZone> nearby = ambientZones.nearby(player.getLocation(), r, nameFilter, MAX_LISTED_ZONES);
@@ -306,6 +377,7 @@ public final class BerliozNetwork {
         send(player, MessageType.ZONE_LIST, baos.toByteArray());
     }
 
+    /** Writes one zone entry of {@link MessageType#ZONE_LIST}: id, name, box corners, urls (aliases excluded). */
     private static void writeZone(DataOutputStream out, AmbientZone z) throws IOException {
         out.writeLong(z.id().getMostSignificantBits());
         out.writeLong(z.id().getLeastSignificantBits());
@@ -323,6 +395,12 @@ public final class BerliozNetwork {
         }
     }
 
+    /**
+     * Handles {@link MessageType#ZONE_SAVE}: creates a zone (random id when none is given) or replaces the one
+     * with the given id, then re-sends the zone list. Requires {@link #AMBIENT_PERMISSION}.
+     * Urls beyond {@link #MAX_ZONE_URLS} are dropped and aliases are capped to the kept url count. A new zone
+     * takes the sender's world; an existing zone keeps its world.
+     */
     private static void handleZoneSave(Player player, byte[] body) {
         if (!player.hasPermission(AMBIENT_PERMISSION)) return;
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(body))) {
@@ -359,6 +437,7 @@ public final class BerliozNetwork {
         resendZoneList(player);
     }
 
+    /** Handles {@link MessageType#ZONE_DELETE}: removes the zone by id and re-sends the list. Requires ambient permission. */
     private static void handleZoneDelete(Player player, byte[] body) {
         if (!player.hasPermission(AMBIENT_PERMISSION) || body.length < 2 * Long.BYTES) {
             return;
@@ -368,6 +447,10 @@ public final class BerliozNetwork {
         resendZoneList(player);
     }
 
+    /**
+     * Handles {@link MessageType#ZONE_PRIORITY}: stores the new priority order (at most {@link #MAX_LISTED_ZONES}
+     * ids) in the store and re-sends the list. Requires {@link #AMBIENT_PERMISSION}.
+     */
     private static void handleZonePriority(Player player, byte[] body) {
         if (!player.hasPermission(AMBIENT_PERMISSION)) return;
         List<UUID> order = new ArrayList<>();
@@ -384,15 +467,23 @@ public final class BerliozNetwork {
         resendZoneList(player);
     }
 
+    /** Re-sends the zone list using the player's last requested radius and filter (defaults if none). */
     private static void resendZoneList(Player player) {
         UUID id = player.getUniqueId();
         sendZoneList(player, zoneListRadius.getOrDefault(id, NEARBY_RADIUS), zoneListFilter.getOrDefault(id, ""));
     }
 
+    /** Registers the receiver for a message type, replacing any previous one. */
     public static void registerReceiver(byte type, Handler handler) {
         HANDLERS.put(type, handler);
     }
 
+    /**
+     * Sends a message to a player: the type byte followed by the body.
+     * Silently skipped when the player's client has not registered the Berlioz channel.
+     *
+     * @throws IllegalStateException if {@link #init} was never called
+     */
     public static void send(Player target, byte type, byte[] body) {
         if (plugin == null) {
             throw new IllegalStateException("BerliozNetwork.init(plugin) was never called");
@@ -404,7 +495,15 @@ public final class BerliozNetwork {
         target.sendPluginMessage(plugin, BerliozChannel.KEY, data);
     }
 
+    /**
+     * Incoming channel listener: splits the type byte from the body and runs the registered {@link Handler}
+     * on the main server thread (scheduled with the Bukkit scheduler). Empty packets and unknown types are logged.
+     */
     private static final class Listener implements PluginMessageListener {
+        /**
+         * Ignores other channels, rejects empty packets, then looks up the handler for the type byte and schedules
+         * it with the body on the main server thread; logs a warning for empty packets and unknown types.
+         */
         @Override
         public void onPluginMessageReceived(String channel, Player player,
                 byte[] message) {

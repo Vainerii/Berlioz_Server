@@ -26,78 +26,127 @@ import vai.berlioz.Messages;
 import vai.berlioz.ambient.AmbientZone;
 import vai.berlioz.ambient.AmbientZoneStore;
 
+/**
+ * Server-side brain of the music broadcast system: decides, for every online player, which track they should hear
+ * and sends the matching orders over the Berlioz plugin channel.
+ * <p>
+ * Three kinds of sources exist: DJ broadcasts (a player's own music, centred on that player and following them),
+ * server broadcasts (fixed in the world at a location, started by command or command block) and ambient zones
+ * (looping playlists tied to an {@link AmbientZone}). A single task ({@link #tick()}) runs every
+ * {@link #TICK_PERIOD} ticks and picks one source per player (server over DJ over ambient). Players without the
+ * mod only receive a clickable chat link. Playback position is tracked by wall-clock time so late joiners can be
+ * started at the right offset. All state is accessed from the main server thread only.
+ */
 public final class BroadcastManager implements Listener {
     /** Fade value meaning "use the client's own fade setting". */
     static final float FADE_CLIENT_DEFAULT = -1f;
+    /** Upper bound in seconds for a DJ-chosen fade. */
     private static final float MAX_FADE = 30f;
+    /** Period in server ticks of the main {@link #tick()} task. */
     private static final int TICK_PERIOD = 10;
+    /** Maximum broadcast radius in blocks. */
     private static final int MAX_RADIUS = 256;
     private static final byte[] EMPTY = new byte[0];
+    /** Play-order kind: DJ broadcast. */
     private static final byte KIND_DJ = 0x0;
+    /** Play-order kind: ambient zone track. */
     private static final byte KIND_AMBIENT = 0x1;
+    /** Play-order kind: server (world-placed) broadcast. */
     private static final byte KIND_SERVER = 0x2;
+    /** Maximum number of times a DJ listener whose track ended early is re-synced to the DJ's timeline. */
     private static final int MAX_RESYNCS_PER_TRACK = 3;
+    /** Maximum title length in characters kept for a DJ broadcast. */
     private static final int MAX_TITLE_CHARS = 128;
+    /** Seconds past a track's duration before the timeline check declares it ended. */
     private static final double END_SLACK_S = 1.0;
+    /** Seconds before the end of a track within which a listener's "track ended" report is not a premature end. */
     private static final double NEAR_END_S = 2.0;
+    /** Minimum track length in seconds assumed for a server source whose duration was learned from the timeline. */
     private static final float MIN_SERVER_TRACK_S = 5f;
+    /** Extra blocks beyond a DJ's radius in which an approaching player is told to pre-cache the track. */
     private static final int APPROACH_MARGIN = 20;
+    /** Minimum delay in milliseconds between two server-broadcast restarts for the same listener. */
     private static final long MIN_SERVER_LOOP_MS = 5000L;
+    /** Age in milliseconds after which a server source is removed regardless of anything else (8 hours). */
     private static final long SERVER_SOURCE_MAX_AGE_MS = 8L * 3600L * 1000L;
+    /** Number of ticks between two prunes of the server sources. */
     private static final int PRUNE_EVERY_TICKS = 20;
 
+    /** One active broadcast, either a DJ's (owned by a player) or a server one (fixed at {@link #origin}). */
     private static final class Source {
+        /** Owning player for a DJ source, or a UUID derived from the location for a server source. */
         private UUID ownerId;
+        /** Centre of a server source; null for DJ sources, which follow their owner. */
         private Location origin;
         private boolean server;
+        /** Whether the server source was started by a command block (removed when the block disappears). */
         private boolean commandBlock;
+        /** Creation time (epoch ms) of a server source; unused for DJ sources. */
         private long createdMillis;
         private String url;
+        /** Audible radius in blocks. */
         private int radius;
         private boolean paused;
+        /** Playback position in seconds at {@link #startMillis}, or the frozen position while paused. */
         private double baseOffset;
+        /** Epoch ms at which {@link #baseOffset} was valid. */
         private long startMillis;
-        // DJ-chosen fade (seconds) listeners apply on stop, seek and track change
+        /** DJ-chosen fade in seconds listeners apply on stop, seek and track change; may be client default. */
         private float fade = FADE_CLIENT_DEFAULT;
+        /** Track length in seconds, 0 while unknown. */
         private float duration = 0f;
         private boolean ended;
         private String title = "";
 
+        /** Returns the current playback position in seconds. */
         private double offset(long now) {
             return paused ? baseOffset : baseOffset + (now - startMillis) / 1000.0;
         }
 
+        /** Whether the position is at least {@code slack} seconds past the end; always false while duration is unknown. */
         private boolean over(long now, double slack) {
             return duration > 0f && offset(now) >= duration + slack;
         }
     }
 
+    /** What a player is currently being served, so the tick only sends orders on change. */
     private static final class Heard {
+        /** Source id: DJ owner, server source owner id, or ambient zone id depending on the flags. */
         private UUID source;
         private String url;
         private boolean isPaused;
+        /** True for an ambient zone track. */
         private boolean isAmbiant;
+        /** True for a server broadcast. If both flags are false, the source is a DJ. */
         private boolean isServer;
-        // If both are false, then it's DJ. Maybe I should change that
+        /** Index in the zone's URL list of the ambient track playing; ambient only. */
         private int ambientIndex;
+        /** Number of re-syncs already sent for the current DJ track. */
         private int resyncs;
     }
 
     private final JavaPlugin plugin;
     private final AmbientZoneStore zones;
+    /** Delay in milliseconds before ambient music may start after a broadcast was lost. */
     private final long graceMillis;
+    /** Active DJ sources by owner UUID. */
     private final Map<UUID, Source> sources = new HashMap<>();
+    /** What each player is currently hearing, by player UUID. */
     private final Map<UUID, Heard> heard = new HashMap<>();
+    /** Per player, epoch ms until which ambient music is held back after a broadcast stopped. */
     private final Map<UUID, Long> graceUntil = new HashMap<>();
-    private final Map<UUID, Integer> permSent = new HashMap<>(); // bit 0: playlist, bit 1: ambient
-    // Last track URL each approaching player was told to pre-cache, to avoid resend
+    /** Last permission state sent per player (bit 0: playlist, bit 1: ambient). */
+    private final Map<UUID, Integer> permSent = new HashMap<>();
+    /** Last track URL each approaching player was told to pre-cache, to avoid resend. */
     private final Map<UUID, String> approachCached = new HashMap<>();
-    // Last track URL each modless player was sent a chat link for, to avoid resend
+    /** Last track URL each modless player was sent a chat link for, to avoid resend. */
     private final Map<UUID, String> chatNotified = new HashMap<>();
-    // Last time each player looped the server broadcast, to throttle a failing stream.
+    /** Last time (epoch ms) each player looped the server broadcast, to throttle a failing stream. */
     private final Map<UUID, Long> lastServerLoop = new HashMap<>();
+    /** Active server sources by location key (see {@link #serverKey(Location)}). */
     private final Map<String, Source> serverSources = new HashMap<>();
-    private int pruneCounter = 0; // ticks since the last server-source prune
+    /** Ticks since the last server-source prune. */
+    private int pruneCounter = 0;
 
     BroadcastManager(JavaPlugin plugin, AmbientZoneStore zones, long graceMillis) {
         this.plugin = plugin;
@@ -105,11 +154,19 @@ public final class BroadcastManager implements Listener {
         this.graceMillis = graceMillis;
     }
 
+    /** Registers the quit listener and starts the repeating {@link #tick()} task. */
     void start() {
         plugin.getServer().getPluginManager().registerEvents(this, plugin);
         Bukkit.getScheduler().runTaskTimer(plugin, this::tick, TICK_PERIOD, TICK_PERIOD);
     }
 
+    /**
+     * Starts (or replaces) the DJ broadcast of a player; listeners are served on the next tick.
+     * Values are sanitised: radius is clamped to 1..{@link #MAX_RADIUS}, the title truncated, fade clamped.
+     *
+     * @param fade     fade in seconds, or {@link #FADE_CLIENT_DEFAULT}
+     * @param duration track length in seconds, 0 if unknown
+     */
     void startBroadcast(Player owner, int radius, String url, float fade, float duration, String title) {
         Source s = new Source();
         s.title = title.length() > MAX_TITLE_CHARS ? title.substring(0, MAX_TITLE_CHARS) : title;
@@ -126,6 +183,12 @@ public final class BroadcastManager implements Listener {
         heard.values().removeIf(h -> ownerId.equals(h.source) && !h.isAmbiant);
     }
 
+    /**
+     * Re-anchors the DJ timeline to the position the owner's client actually started playing at.
+     * Ignored if the URL does not match the current track, the source is paused or ended, or the position is invalid.
+     *
+     * @param position playback position in seconds
+     */
     void playbackStarted(Player owner, String url, float position) {
         Source s = sources.get(owner.getUniqueId());
         if (s == null || s.paused || s.ended || !s.url.equals(url)) return;
@@ -151,6 +214,12 @@ public final class BroadcastManager implements Listener {
         }
     }
 
+    /**
+     * Ends the DJ broadcast of a player and immediately sends a stop order to its current DJ listeners.
+     * Those listeners are held back from ambient music for the grace delay.
+     *
+     * @param fade fade in seconds listeners apply, or {@link #FADE_CLIENT_DEFAULT}
+     */
     void stopBroadcast(Player owner, float fade) {
         Source s = sources.remove(owner.getUniqueId());
         if (s == null) return;
@@ -166,6 +235,13 @@ public final class BroadcastManager implements Listener {
         });
     }
 
+    /**
+     * Starts (or replaces) a server broadcast fixed at a world location, keyed by its block coordinates.
+     * Current listeners of a replaced source are forgotten so they get a fresh play order on the next tick.
+     *
+     * @param radius       audible radius in blocks, clamped to 1..{@link #MAX_RADIUS}
+     * @param commandBlock whether it was started by a command block; the source is then removed once the block is gone
+     */
     public void startServerBroadcast(Location origin, int radius, String url, boolean commandBlock) {
         String key = serverKey(origin);
         Source s = new Source();
@@ -190,6 +266,10 @@ public final class BroadcastManager implements Listener {
         });
     }
 
+    /**
+     * Removes the closest server broadcast, in the same world as {@code near}, whose radius covers it.
+     * Listeners are not notified here; they are stopped by the next tick.
+     */
     public void stopServerBroadcast(Location near) {
         String bestKey = null;
         double bestSq = Double.MAX_VALUE;
@@ -212,6 +292,7 @@ public final class BroadcastManager implements Listener {
     }
 
 
+    /** Removes expired server sources and those whose command block no longer exists. */
     private void pruneServerSources(long now) {
         serverSources.values().removeIf(s -> shouldRemoveServer(s, now));
     }
@@ -223,6 +304,7 @@ public final class BroadcastManager implements Listener {
         return s.commandBlock && commandBlockGone(s.origin);
     }
 
+    /** Whether the block at {@code origin} is loaded and no longer a command block; false if its chunk is unloaded. */
     private static boolean commandBlockGone(Location origin) {
         var world = origin.getWorld();
         if (world == null) return false;
@@ -233,15 +315,22 @@ public final class BroadcastManager implements Listener {
                 && type != Material.REPEATING_COMMAND_BLOCK;
     }
 
+    /** Builds the map key of a server source: world UID plus block coordinates. */
     private static String serverKey(Location loc) {
         UUID world = loc.getWorld() != null ? loc.getWorld().getUID() : new UUID(0L, 0L);
         return world + ":" + loc.getBlockX() + "," + loc.getBlockY() + "," + loc.getBlockZ();
     }
 
+    /** Derives a stable pseudo owner UUID for a server source from its key. */
     private static UUID serverOwnerId(String key) {
         return UUID.nameUUIDFromBytes(("berlioz-server:" + key).getBytes(StandardCharsets.UTF_8));
     }
 
+    /**
+     * Moves the DJ timeline to {@code offsetSeconds} and re-sends a play order to every current DJ listener.
+     *
+     * @param fade fade in seconds listeners apply, or {@link #FADE_CLIENT_DEFAULT}
+     */
     void seekBroadcast(Player owner, float offsetSeconds, float fade) {
         Source s = sources.get(owner.getUniqueId());
         if (s == null) return;
@@ -263,7 +352,12 @@ public final class BroadcastManager implements Listener {
     }
 
 
-    /** A track ended on player's client; reportedDuration is its length if the client knows it. */
+    /**
+     * Handles a "track ended" report from a client: ends the DJ source, restarts a listener, loops a server source
+     * or advances to the next ambient track, depending on what the player was hearing.
+     *
+     * @param reportedDuration track length in seconds if the client knows it, otherwise 0 or less
+     */
     public void askNext(Player player, float reportedDuration) {
         UUID id = player.getUniqueId();
         Heard last = heard.get(id);
@@ -281,6 +375,10 @@ public final class BroadcastManager implements Listener {
         sendAmbient(player, zone, last.ambientIndex + 1);
     }
 
+    /**
+     * A DJ track ended on a client. The owner's report ends the source; a listener's report is treated as a
+     * dropout and re-synced unless the timeline is within {@link #NEAR_END_S} of the end.
+     */
     private void djTrackEnded(Player player, Heard last, float reportedDuration) {
         Source dj = sources.get(last.source);
         if (dj == null || !dj.url.equals(last.url)) return;
@@ -293,6 +391,7 @@ public final class BroadcastManager implements Listener {
         resyncDjListener(player, last);
     }
 
+    /** Marks a DJ source as ended once and tells its owner with a SOURCE_ENDED message carrying the URL. */
     private void endDjSource(Source dj) {
         if (dj.ended) return;
         dj.ended = true;
@@ -307,6 +406,7 @@ public final class BroadcastManager implements Listener {
         BerliozNetwork.send(owner, MessageType.SOURCE_ENDED, baos.toByteArray());
     }
 
+    /** Re-sends the DJ's current position to a listener whose track ended early, at most {@link #MAX_RESYNCS_PER_TRACK} times. */
     private void resyncDjListener(Player player, Heard last) {
         if (last.resyncs >= MAX_RESYNCS_PER_TRACK) return;
         Source dj = sources.get(last.source);
@@ -319,6 +419,10 @@ public final class BroadcastManager implements Listener {
         sendPlayOrder(player, dj, System.currentTimeMillis());
     }
 
+    /**
+     * A server track ended on a client. Learns the track duration if unknown; removes the source when its timeline
+     * is over, otherwise re-syncs the listener (throttled by {@link #MIN_SERVER_LOOP_MS}).
+     */
     private void serverTrackEnded(Player player, Heard last, float reportedDuration) {
         Source s = serverSourceById(last.source);
         if (s == null || !s.url.equals(last.url) || !covers(s, player)) return;
@@ -343,6 +447,7 @@ public final class BroadcastManager implements Listener {
         serverSources.values().remove(s);
     }
 
+    /** Ends DJ sources and drops server sources whose known duration has elapsed by more than {@link #END_SLACK_S}. */
     private void checkTimelines(long now) {
         for (Source s : sources.values()) {
             if (!s.ended && s.over(now, END_SLACK_S)) endDjSource(s);
@@ -350,6 +455,7 @@ public final class BroadcastManager implements Listener {
         serverSources.values().removeIf(s -> s.over(now, END_SLACK_S));
     }
 
+    /** Forgets all per-player state of a leaving player, including their DJ source. */
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
         UUID id = event.getPlayer().getUniqueId();
@@ -362,6 +468,11 @@ public final class BroadcastManager implements Listener {
         lastServerLoop.remove(id);
     }
 
+    /**
+     * Main periodic task. Prunes server sources, checks timelines, then for each online player picks the active
+     * source (server, else nearest DJ) and serves it; with none, serves ambient music or silence and pre-caching.
+     * Players without the mod only get a chat link.
+     */
     private void tick() {
         long now = System.currentTimeMillis();
         if (++pruneCounter >= PRUNE_EVERY_TICKS) {
@@ -394,6 +505,10 @@ public final class BroadcastManager implements Listener {
         }
     }
 
+    /**
+     * Starts a DJ source for a player if they are not already hearing it, otherwise propagates pause/resume changes.
+     * Does nothing once the source has ended or its timeline is over.
+     */
     private void serveDj(Player p, UUID id, Source dj, long now) {
         if (dj.ended || dj.over(now, 0)) return;
         Heard last = heard.get(id);
@@ -414,6 +529,7 @@ public final class BroadcastManager implements Listener {
     }
 
 
+    /** Starts a server source for a player if they are not already hearing it. */
     private void serveServer(Player p, UUID id, Source src, long now) {
         Heard last = heard.get(id);
         if (last == null || !last.isServer
@@ -427,6 +543,10 @@ public final class BroadcastManager implements Listener {
         }
     }
 
+    /**
+     * Called when no broadcast covers the player. Stops a lost DJ/server broadcast and starts the grace delay, then
+     * once the delay has passed starts the ambient zone at the player's location or stops music if there is none.
+     */
     private void serveAmbientOrSilence(Player p, UUID id, long now) {
         Heard last = heard.get(id);
         if (last != null && !last.isAmbiant) {
@@ -453,7 +573,7 @@ public final class BroadcastManager implements Listener {
         sendAmbient(p, zone, 0);
     }
 
-    /** Re-sent permissions when they change */
+    /** Sends the PERMISSION message (playlist, ambient flags) when the player's permissions differ from the last sent. */
     private void refreshPermission(Player p, UUID id) {
         boolean playlist = p.hasPermission(BerliozNetwork.PLAYLIST_PERMISSION);
         boolean ambient = p.hasPermission(BerliozNetwork.AMBIENT_PERMISSION);
@@ -466,6 +586,7 @@ public final class BroadcastManager implements Listener {
         }
     }
 
+    /** Returns the closest DJ source (by owner position) whose radius covers the listener, or null. */
     private Source nearestSource(Player listener) {
         Location at = listener.getLocation();
         Source best = null;
@@ -482,6 +603,7 @@ public final class BroadcastManager implements Listener {
         return best;
     }
 
+    /** Returns the closest server source covering the player, or null. */
     private Source findServerSource(Player p) {
         Source best = null;
         double bestSq = Double.MAX_VALUE;
@@ -497,13 +619,14 @@ public final class BroadcastManager implements Listener {
         return best;
     }
 
-    /** Whether server source is in p}s world and its radius covers them. */
+    /** Whether the server source is in the player's world and its radius covers them. */
     private static boolean covers(Source s, Player p) {
         Location o = s.origin;
         return o != null && o.getWorld() != null && o.getWorld().equals(p.getWorld())
                 && o.distanceSquared(p.getLocation()) <= (double) s.radius * s.radius;
     }
 
+    /** Finds a server source by its pseudo owner id, or null. */
     private Source serverSourceById(UUID id) {
         for (Source s : serverSources.values()) {
             if (s.ownerId.equals(id)) return s;
@@ -511,10 +634,12 @@ public final class BroadcastManager implements Listener {
         return null;
     }
 
+    /** Whether the client registered the Berlioz plugin channel, i.e. has the mod. */
     private static boolean hasBerlioz(Player p) {
         return p.getListeningPluginChannels().contains(BerliozChannel.KEY);
     }
 
+    /** Returns the closest DJ source whose radius does not yet cover the listener but is within the approach margin. */
     private Source approachingSource(Player listener) {
         Location at = listener.getLocation();
         Source best = null;
@@ -548,7 +673,7 @@ public final class BroadcastManager implements Listener {
     private void notifyChatLink(Player p, UUID id, String url) {
         if (url.equals(chatNotified.get(id))) return;
         chatNotified.put(id, url);
-        if (!url.startsWith("http")) return; // Trick for mc thing
+        if (!url.startsWith("http")) return; // only web URLs can be made clickable
         Messages.Lang lang = Messages.langOf(p);
         Component link = Component.text(Messages.get(lang, "music.listen"))
                 .color(NamedTextColor.WHITE)
@@ -560,7 +685,7 @@ public final class BroadcastManager implements Listener {
                 .append(Component.text(Messages.get(lang, "music.suffix"), NamedTextColor.AQUA)));
     }
 
-    /** Sends the ambient track at index of zone to listener. */
+    /** Sends the ambient track at {@code index} (wrapped around the list) of the zone to the listener and records it. */
     private void sendAmbient(Player listener, AmbientZone zone, int index) {
         List<String> urls = zone.urls();
         int idx = ((index % urls.size()) + urls.size()) % urls.size();
@@ -575,12 +700,17 @@ public final class BroadcastManager implements Listener {
         heard.put(listener.getUniqueId(), h);
     }
 
+    /** Sends a play order for a DJ or server source at its current timeline position. Server sources use the client fade. */
     private static void sendPlayOrder(Player listener, Source source, long now) {
         byte kind = source.server ? KIND_SERVER : KIND_DJ;
         float fade = source.server ? FADE_CLIENT_DEFAULT : source.fade;
         sendPlayOrder(listener, source.url, (float) source.offset(now), source.paused, kind, fade, source.title);
     }
 
+    /**
+     * Sends a PLAY_ORDER. Body: float offset (seconds), boolean paused, byte kind, UTF url, float fade, UTF title.
+     * The trailing fade and title fields are optional additions on the client side.
+     */
     private static void sendPlayOrder(Player listener, String url, float offset, boolean paused, byte kind,
             float fade, String title) {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
@@ -601,6 +731,7 @@ public final class BroadcastManager implements Listener {
         return ByteBuffer.allocate(Float.BYTES).putFloat(fade).array();
     }
 
+    /** Maps NaN or negative fades to {@link #FADE_CLIENT_DEFAULT} and caps the rest at {@link #MAX_FADE}. */
     private static float clampFade(float fade) {
         if (Float.isNaN(fade) || fade < 0f) return FADE_CLIENT_DEFAULT;
         return Math.min(fade, MAX_FADE);

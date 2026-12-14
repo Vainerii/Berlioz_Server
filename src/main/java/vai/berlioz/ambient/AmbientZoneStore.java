@@ -11,7 +11,11 @@ import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
 
-/** Stores AmbientZones in zones.yml. */
+/**
+ * In-memory registry of {@link AmbientZone}s persisted to {@code zones.yml} in the plugin data folder.
+ * <p>
+ * Every mutation rewrites the file synchronously. Not thread-safe: callers use it from the main thread.
+ */
 public final class AmbientZoneStore {
 
     private final JavaPlugin plugin;
@@ -25,6 +29,7 @@ public final class AmbientZoneStore {
         load();
     }
 
+    /** Reads zones.yml if present; malformed entries are logged and skipped. */
     private void load() {
         if (!file.exists()) return;
         YamlConfiguration yaml = YamlConfiguration.loadConfiguration(file);
@@ -49,9 +54,9 @@ public final class AmbientZoneStore {
     }
 
     /**
-     * Writes all zones to disk, creating the plugin folder if needed.
-     * I think it's ok to do it in the main thread, as saving a new zone is a rare occurrence.
-     * Btw it's ugly, but I think it's faster
+     * Writes all zones to zones.yml, creating the plugin folder if needed and backing up the previous file first.
+     * Runs synchronously on the calling (main) thread, which is acceptable as zone edits are rare.
+     * IO errors are logged, not thrown.
      */
     public void save() {
         YamlConfiguration yaml = new YamlConfiguration();
@@ -83,7 +88,7 @@ public final class AmbientZoneStore {
         }
     }
 
-    /** Copies the current zones.yml to zones.yml.bak,nothing is lost if save fails. */
+    /** Copies the current zones.yml to zones.yml.bak so nothing is lost if the save fails. */
     private void backup() {
         if (!file.exists()) return;
         File bak = new File(file.getParentFile(), file.getName() + ".bak");
@@ -94,12 +99,17 @@ public final class AmbientZoneStore {
         }
     }
 
+    /**
+     * Adds or replaces a zone and saves. When replacing, the stored priority set ({@code above}) is kept
+     * and the one carried by {@code zone} is ignored.
+     */
     public void put(AmbientZone zone) {
         AmbientZone old = zones.get(zone.id());
         zones.put(zone.id(), old != null ? zone.withAbove(old.above()) : zone);
         save();
     }
 
+    /** Removes a zone, drops references to it from the other zones' priority sets, and saves. No-op if unknown. */
     public void remove(UUID id) {
         if (zones.remove(id) == null) return;
         for (AmbientZone z : new ArrayList<>(zones.values())) {
@@ -112,6 +122,15 @@ public final class AmbientZoneStore {
         save();
     }
 
+    /**
+     * Sets the relative priority of the given zones and saves.
+     * <p>
+     * Each zone is made to take priority over every zone listed after it and not over those listed before it.
+     * Unknown and duplicate ids are ignored; fewer than two valid ids is a no-op. Relations with zones
+     * not in the list are untouched.
+     *
+     * @param topToBottom zone ids, highest priority first
+     */
     public void setOrder(List<UUID> topToBottom) {
         List<UUID> ids = new ArrayList<>();
         for (UUID id : topToBottom) {
@@ -134,8 +153,10 @@ public final class AmbientZoneStore {
         return zones.get(id);
     }
 
-    // Zones of loc's world within radius of their nearest edge whose name contains nameFilter
-    // (case-insensitive, "" = all), nearest first, at most limit of them
+    /**
+     * Returns the zones of {@code loc}'s world whose nearest edge is within {@code radius} blocks and whose name
+     * contains {@code nameFilter} (case-insensitive, empty = all), nearest first, at most {@code limit} of them.
+     */
     public List<AmbientZone> nearby(Location loc, double radius, String nameFilter, int limit) {
         double r2 = radius * radius;
         String filter = nameFilter.toLowerCase(Locale.ROOT);
@@ -149,7 +170,12 @@ public final class AmbientZoneStore {
         return out.size() > limit ? new ArrayList<>(out.subList(0, limit)) : out;
     }
 
-    /** Zones containing loc, highest priority first. */
+    /**
+     * Returns the zones containing {@code loc}, highest priority first.
+     * <p>
+     * Zones are ranked by how many of the other matching zones they {@linkplain #beats beat}; ties are broken
+     * by smaller volume, then by id.
+     */
     public List<AmbientZone> zonesAt(Location loc) {
         List<AmbientZone> here = new ArrayList<>();
         for (AmbientZone z : zones.values()) {
@@ -169,11 +195,16 @@ public final class AmbientZoneStore {
         return here;
     }
 
+    /** Returns the highest-priority zone containing {@code loc}, or null if none. */
     public AmbientZone zoneAt(Location loc) {
         List<AmbientZone> here = zonesAt(loc);
         return here.isEmpty() ? null : here.getFirst();
     }
 
+    /**
+     * Returns whether {@code a} outranks {@code b}: explicit priority first (a listed above b wins,
+     * b above a loses), then smaller volume, then smaller id.
+     */
     private static boolean beats(AmbientZone a, AmbientZone b) {
         if (a.above().contains(b.id())) return true;
         if (b.above().contains(a.id())) return false;
@@ -181,13 +212,13 @@ public final class AmbientZoneStore {
         return a.id().compareTo(b.id()) < 0;
     }
 
+    /** Parses the {@code above} UUID list of a zone section, silently skipping invalid entries. */
     private static Set<UUID> readIds(ConfigurationSection s) {
         Set<UUID> out = new HashSet<>();
         for (String raw : s.getStringList("above")) {
             try {
                 out.add(UUID.fromString(raw));
             } catch (IllegalArgumentException ignored) {
-                // Skip
             }
         }
         return out;

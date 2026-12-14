@@ -21,10 +21,16 @@ import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
 
+/**
+ * Brigadier definition of the {@code /berlioz} command: {@code play <radius> <uri>}, {@code preload <radius> <uri>}
+ * and {@code stop}. Requires {@link BerliozNetwork#COMMAND_PERMISSION}. Each subcommand acts around the
+ * location of the command source.
+ */
 public class BerliozCommand {
 
     public BerliozCommand(@NonNull BerliozServer plugin) {}
 
+    /** Builds the command tree, to be registered by the plugin on the COMMANDS lifecycle event. */
     public LiteralArgumentBuilder<CommandSourceStack> createCommand() {
         var command = Commands.literal("berlioz");
 
@@ -58,6 +64,7 @@ public class BerliozCommand {
                 .requires(source -> source.getSender().hasPermission(BerliozNetwork.COMMAND_PERMISSION));
     }
 
+    /** Asks clients within {@code radius} blocks of the source location to pre-cache the track, without playing it. */
     private int preload(CommandContext<CommandSourceStack> ctx) {
         var radius = ctx.getArgument("radius", Integer.class);
         var location = ctx.getSource().getLocation();
@@ -92,6 +99,10 @@ public class BerliozCommand {
         return Command.SINGLE_SUCCESS;
     }
 
+    /**
+     * Starts a server broadcast of the track at the source location with the given radius (blocks).
+     * The last argument tells the network layer whether the source is a command block.
+     */
     private int play(CommandContext<CommandSourceStack> ctx) {
         var radiusArgument = ctx.getArgument("radius", Integer.class);
         var trackUri = ctx.getArgument("uri", URI.class);
@@ -126,6 +137,7 @@ public class BerliozCommand {
         return Command.SINGLE_SUCCESS;
     }
 
+    /** Stops the server broadcast nearest to the source location; fails with a message if there is no location. */
     private int stop(CommandContext<CommandSourceStack> ctx) {
         var sender = ctx.getSource().getSender();
         var location = ctx.getSource().getLocation();

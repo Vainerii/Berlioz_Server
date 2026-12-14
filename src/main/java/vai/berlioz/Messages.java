@@ -5,12 +5,17 @@ import java.util.Map;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
-/** Not that good, but the lang thing from mods doesnt exist */
+/**
+ * Minimal server-side translation table (English and French), since the mod language-file system is not
+ * available to a Paper plugin. Templates use {@link String#format} placeholders.
+ */
 public final class Messages {
 
+    /** Supported languages. */
     public enum Lang { EN, FR }
 
-    private static final Map<String, String[]> TABLE = new HashMap<>(); // key -> {EN, FR}
+    /** Message key to {EN, FR} template pair. */
+    private static final Map<String, String[]> TABLE = new HashMap<>();
 
     static {
         put("cmd.noPermission",
@@ -59,6 +64,7 @@ public final class Messages {
 
     private Messages() {}
 
+    /** Returns FR for a player whose client locale is French, EN for everyone else (including console). */
     public static Lang langOf(CommandSender sender) {
         if (sender instanceof Player player
                 && "fr".equalsIgnoreCase(player.locale().getLanguage())) {
@@ -67,6 +73,10 @@ public final class Messages {
         return Lang.EN;
     }
 
+    /**
+     * Returns the template for {@code key} in {@code lang}, formatted with {@code args} if any.
+     * An unknown key is returned unchanged.
+     */
     public static String get(Lang lang, String key, Object... args) {
         String[] pair = TABLE.get(key);
         if (pair == null) {
