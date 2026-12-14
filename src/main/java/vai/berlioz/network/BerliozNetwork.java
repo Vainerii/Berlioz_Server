@@ -184,6 +184,14 @@ public final class BerliozNetwork {
             }
         });
 
+        registerReceiver(MessageType.SYNC_REQUEST, (player, body) -> {
+            try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(body))) {
+                broadcasts.syncRequest(player, in.readUTF());
+            } catch (IOException ignored) {
+                // Malformed request = no answer; the client starts uncorrected after its timeout
+            }
+        });
+
         registerReceiver(MessageType.ZONE_LIST_REQUEST, BerliozNetwork::handleZoneListRequest);
         registerReceiver(MessageType.ZONE_SAVE, BerliozNetwork::handleZoneSave);
         registerReceiver(MessageType.ZONE_DELETE, BerliozNetwork::handleZoneDelete);
@@ -203,11 +211,11 @@ public final class BerliozNetwork {
     }
 
     /** Sends {@link MessageType#PERMISSION}: playlist flag, ambient flag, then the supported feature bits. */
-    private static void sendPermission(Player player) {
+    static void sendPermission(Player player) {
         send(player, MessageType.PERMISSION, new byte[] {
             (byte) (player.hasPermission(PLAYLIST_PERMISSION) ? 1 : 0),
             (byte) (player.hasPermission(AMBIENT_PERMISSION) ? 1 : 0),
-            (byte) MessageType.FEATURE_PLAYBACK_STARTED
+            (byte) (MessageType.FEATURE_PLAYBACK_STARTED | MessageType.FEATURE_SYNC)
         });
     }
 

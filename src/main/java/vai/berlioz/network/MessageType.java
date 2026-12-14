@@ -82,9 +82,22 @@ public final class MessageType {
     public static final byte ZONE_PRIORITY = 0x19;
     /** C->S [UTF url][float position]. The DJ's client really started playing its broadcast url at position. */
     public static final byte PLAYBACK_STARTED = 0x1A;
+    /**
+     * C->S [UTF url]. A listener's track is decoded and held: asks for the current timeline position.
+     * Sent only if the server announced {@link #FEATURE_SYNC}.
+     */
+    public static final byte SYNC_REQUEST = 0x1B;
+    /**
+     * S->C [UTF url][float position][bool paused][int heldMs]. Answer to {@link #SYNC_REQUEST}: timeline position
+     * in seconds at sending time, negative = play without correction. heldMs = time the server kept the request
+     * waiting for the DJ's real start, to subtract from the measured round trip.
+     */
+    public static final byte SYNC_POSITION = 0x1C;
 
     /** {@link #PERMISSION} feature bit: the server understands {@link #PLAYBACK_STARTED}. */
     public static final int FEATURE_PLAYBACK_STARTED = 1;
+    /** {@link #PERMISSION} feature bit: the server answers {@link #SYNC_REQUEST}. */
+    public static final int FEATURE_SYNC = 2;
 
     private MessageType() {}
 }

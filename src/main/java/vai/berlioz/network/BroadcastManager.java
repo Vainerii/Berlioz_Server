@@ -71,6 +71,8 @@ public final class BroadcastManager implements Listener {
     private static final long SERVER_SOURCE_MAX_AGE_MS = 8L * 3600L * 1000L;
     /** Number of ticks between two prunes of the server sources. */
     private static final int PRUNE_EVERY_TICKS = 20;
+    /** Longest time in ms a SYNC_REQUEST is kept waiting for the DJ's real start (old DJ clients never report it). */
+    private static final long SYNC_MAX_WAIT_MS = 5000L;
 
     /** One active broadcast, either a DJ's (owned by a player) or a server one (fixed at {@link #origin}). */
     private static final class Source {
@@ -97,6 +99,11 @@ public final class BroadcastManager implements Listener {
         private float duration = 0f;
         private boolean ended;
         private String title = "";
+        /**
+         * Whether the timeline is anchored on the owner's real playback start (PLAYBACK_STARTED received since
+         * the last start or seek). Always true for server sources, whose timeline is the server clock.
+         */
+        private boolean startConfirmed;
 
         /** Returns the current playback position in seconds. */
         private double offset(long now) {
@@ -147,6 +154,20 @@ public final class BroadcastManager implements Listener {
     private final Map<String, Source> serverSources = new HashMap<>();
     /** Ticks since the last server-source prune. */
     private int pruneCounter = 0;
+    /** SYNC_REQUESTs waiting for their DJ's real start, by player UUID. */
+    private final Map<UUID, PendingSync> pendingSyncs = new HashMap<>();
+
+    /** A listener's SYNC_REQUEST kept until the DJ's timeline is anchored. */
+    private static final class PendingSync {
+        private final String url;
+        /** Epoch ms of reception, to report how long it was held and to give up after {@link #SYNC_MAX_WAIT_MS}. */
+        private final long receivedMillis;
+
+        PendingSync(String url, long receivedMillis) {
+            this.url = url;
+            this.receivedMillis = receivedMillis;
+        }
+    }
 
     BroadcastManager(JavaPlugin plugin, AmbientZoneStore zones, long graceMillis) {
         this.plugin = plugin;
@@ -196,6 +217,8 @@ public final class BroadcastManager implements Listener {
         if (s.duration > 0f && position > s.duration) return;
         s.baseOffset = position;
         s.startMillis = System.currentTimeMillis();
+        s.startConfirmed = true;
+        processPendingSyncs(s.startMillis);
     }
 
     void pauseBroadcast(Player owner) {
@@ -338,6 +361,7 @@ public final class BroadcastManager implements Listener {
         s.ended = false;
         s.baseOffset = Math.max(0f, offsetSeconds);
         s.startMillis = System.currentTimeMillis();
+        s.startConfirmed = false;
         long now = System.currentTimeMillis();
         for (Map.Entry<UUID, Heard> e : heard.entrySet()) {
             Heard h = e.getValue();
@@ -466,6 +490,62 @@ public final class BroadcastManager implements Listener {
         approachCached.remove(id);
         chatNotified.remove(id);
         lastServerLoop.remove(id);
+        pendingSyncs.remove(id);
+    }
+
+    /**
+     * Handles a listener's SYNC_REQUEST: answers with the timeline position of the source it hears, or keeps the
+     * request until the DJ's real start is known (at most {@link #SYNC_MAX_WAIT_MS}).
+     */
+    void syncRequest(Player player, String url) {
+        long now = System.currentTimeMillis();
+        pendingSyncs.put(player.getUniqueId(), new PendingSync(url, now));
+        processPendingSyncs(now);
+    }
+
+    /** Answers every pending SYNC_REQUEST that can be answered now; drops those of offline players. */
+    private void processPendingSyncs(long now) {
+        pendingSyncs.entrySet().removeIf(e -> {
+            Player p = Bukkit.getPlayer(e.getKey());
+            return p == null || trySendSync(p, e.getValue(), now);
+        });
+    }
+
+    /**
+     * Sends SYNC_POSITION for one request if possible. A request for a track the player is no longer served is
+     * answered with a negative position (play uncorrected).
+     *
+     * @return true if answered, false to keep it waiting
+     */
+    private boolean trySendSync(Player p, PendingSync req, long now) {
+        Heard h = heard.get(p.getUniqueId());
+        Source s = null;
+        if (h != null && !h.isAmbiant && req.url.equals(h.url)) {
+            s = h.isServer ? serverSourceById(h.source) : sources.get(h.source);
+        }
+        if (s == null || !s.url.equals(req.url)) {
+            sendSyncPosition(p, req.url, -1f, false, now - req.receivedMillis);
+            return true;
+        }
+        boolean waitForDj = !s.server && !s.startConfirmed && !s.paused
+                && !p.getUniqueId().equals(s.ownerId) && now - req.receivedMillis < SYNC_MAX_WAIT_MS;
+        if (waitForDj) return false;
+        sendSyncPosition(p, req.url, (float) s.offset(now), s.paused, now - req.receivedMillis);
+        return true;
+    }
+
+    /** Sends SYNC_POSITION: url, position in seconds (negative = no correction), paused, time held in ms. */
+    private static void sendSyncPosition(Player p, String url, float position, boolean paused, long heldMs) {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(baos)) {
+            out.writeUTF(url);
+            out.writeFloat(position);
+            out.writeBoolean(paused);
+            out.writeInt((int) Math.min(Integer.MAX_VALUE, heldMs));
+        } catch (IOException e) {
+            return;
+        }
+        BerliozNetwork.send(p, MessageType.SYNC_POSITION, baos.toByteArray());
     }
 
     /**
@@ -480,6 +560,7 @@ public final class BroadcastManager implements Listener {
             pruneServerSources(now);
         }
         checkTimelines(now);
+        if (!pendingSyncs.isEmpty()) processPendingSyncs(now);
         for (Player p : Bukkit.getOnlinePlayers()) {
             UUID id = p.getUniqueId();
             boolean hasMod = hasBerlioz(p);
@@ -580,8 +661,7 @@ public final class BroadcastManager implements Listener {
         int state = (playlist ? 1 : 0) | (ambient ? 2 : 0);
         Integer prev = permSent.get(id);
         if (prev == null || prev != state) {
-            BerliozNetwork.send(p, MessageType.PERMISSION,
-                    new byte[] {(byte) (playlist ? 1 : 0), (byte) (ambient ? 1 : 0)});
+            BerliozNetwork.sendPermission(p);
             permSent.put(id, state);
         }
     }
@@ -691,6 +771,11 @@ public final class BroadcastManager implements Listener {
         int idx = ((index % urls.size()) + urls.size()) % urls.size();
         String url = urls.get(idx);
         sendPlayOrder(listener, url, 0f, false, KIND_AMBIENT, FADE_CLIENT_DEFAULT, zone.aliases().get(idx));
+        if (urls.size() > 1) {
+            // Resolve the next track ahead so it starts without waiting (stream URL, YouTube ad delay)
+            String next = urls.get((idx + 1) % urls.size());
+            BerliozNetwork.send(listener, MessageType.CACHE_ORDER, next.getBytes(StandardCharsets.UTF_8));
+        }
         Heard h = new Heard();
         h.source = zone.id();
         h.url = url;
